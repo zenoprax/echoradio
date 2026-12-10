@@ -1,6 +1,6 @@
 services:
   echoradio:
-    image: simonsecuritypedant/echoradio:latest
+    image: ghcr.io/zenoprax/echoradio:latest
     container_name: echoradio
     ports:
       - "8080:8080"   # Web UI, web player, HLS and /listen/<stream> icecast relay (single port)

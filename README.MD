@@ -35,7 +35,7 @@ your 7 am.
 # docker-compose.yaml
 services:
   echoradio:
-    image: simonsecuritypedant/echoradio:latest
+    image: ghcr.io/zenoprax/echoradio:latest
     container_name: echoradio
     ports:
       - "8080:8080"   # web UI, player, HLS and /listen/<stream>
@@ -182,15 +182,32 @@ over to recorded audio within minutes.
 
 ### Publishing a multi-arch image
 
-Pushing a version tag (for example `2.1.0`) runs the GitHub Actions workflow in
-`.github/workflows/docker.yml`, which builds the amd64 and arm64 image, pushes it to Docker Hub as that
-version and `latest`, and creates the GitHub release from the matching `CHANGELOG.md` section. The
-repository needs two secrets: `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub access token).
+Publishing is driven by signed tags. Create an annotated tag with a key that is registered at
+<https://github.com/settings/keys>, then push it:
+
+```sh
+git tag -s 2.2.0 -m "EchoRadio 2.2.0"
+git push origin 2.2.0
+```
+
+The workflow in `.github/workflows/docker.yml` then:
+
+1. refuses lightweight tags and tags GitHub cannot verify, and checks that `VERSION` in
+   `python/mods/__init__.py` and the `CHANGELOG.md` heading match the tag;
+2. builds `linux/amd64` on `ubuntu-24.04` and `linux/arm64` on `ubuntu-24.04-arm` natively, with no
+   QEMU emulation;
+3. merges the two images into one manifest and pushes `2.2.0`, `2.2` and `latest` to
+   `ghcr.io/zenoprax/echoradio`;
+4. creates the GitHub release from the matching `CHANGELOG.md` section.
+
+No repository secrets are needed; the workflow uses the built-in `GITHUB_TOKEN`. The container package
+starts private, so make it public once under the repository's package settings to let hosts and users
+pull it anonymously.
 
 To build by hand instead:
 
 ```sh
-docker buildx build --platform linux/amd64,linux/arm64 -t simonsecuritypedant/echoradio:latest --push .
+docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/zenoprax/echoradio:latest --push .
 ```
 
 Liquidsoap comes from Savonet's prebuilt `.deb` (`LIQUIDSOAP_VERSION` build argument, default 2.4.6),

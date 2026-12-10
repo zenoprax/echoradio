@@ -1,64 +1,214 @@
-# Builds the multi-arch image and pushes it to Docker Hub whenever a version tag (e.g. 2.1.0) is pushed,
-# then creates the GitHub release from the matching CHANGELOG section.
+# Builds the multi-arch EchoRadio image natively (no QEMU) and publishes it to the GitHub Container
+# Registry whenever a signed version tag such as 2.2.0 is pushed.
 #
-# Required repository secrets: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN (a Docker Hub access token).
+# A release tag must be annotated and signed, and the signing key must be registered on the GitHub
+# account so that GitHub verifies it. VERSION in python/mods/__init__.py and a CHANGELOG.md section
+# must match the tag as well.
+#
+# No repository secrets are needed: the workflow authenticates with the built-in GITHUB_TOKEN.
+# The GitHub Container Registry package must be made public once so hosts can pull it anonymously.
 name: Build and publish image
 
 on:
   push:
     tags:
       - "[0-9]+.[0-9]+.[0-9]+"
-  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  verify:
+    name: Verify release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@v7
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          fetch-depth: 0
 
-      - name: Image tags
-        id: meta
+      - name: Check the tag is annotated and signed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/}"
-          else
-            VERSION="dev-$(git rev-parse --short HEAD)"
+          tag="${GITHUB_REF_NAME}"
+          object="$(git rev-parse "refs/tags/${tag}")"
+          if [ "$(git cat-file -t "${object}")" != "tag" ]; then
+            echo "::error::${tag} is a lightweight tag. Create it with: git tag -s ${tag} -m 'EchoRadio ${tag}'"
+            exit 1
           fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          TAGS="simonsecuritypedant/echoradio:${VERSION}"
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then TAGS="${TAGS},simonsecuritypedant/echoradio:latest"; fi
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/build-push-action@v6
+          read -r verified reason <<< "$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${object}" \
+            --jq '.verification | "\(.verified) \(.reason)"')"
+          if [ "${verified}" != "true" ]; then
+            echo "::error::${tag} is not verified (${reason}). Sign the tag with a key" \
+              "registered at https://github.com/settings/keys."
+            exit 1
+          fi
+          echo "${tag} is signed and verified by GitHub."
+
+      - name: Check VERSION and CHANGELOG match the tag
+        id: version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' python/mods/__init__.py)"
+          if [ "${version}" != "${tag}" ]; then
+            echo "::error::Tag ${tag} does not match VERSION ${version} in python/mods/__init__.py."
+            exit 1
+          fi
+          if ! grep -qE "^## ${tag}( |$)" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## ${tag}' section."
+            exit 1
+          fi
+          echo "version=${tag}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve the lowercase image name
+        run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      # Docker Hub is deliberately unused: GHCR (above) is the only registry.
+      # The former Docker Hub login looked like this:
+      # - uses: docker/login-action@v4
+      #   with:
+      #     username: ${{ secrets.DOCKERHUB_USERNAME }}
+      #     password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: "type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true"
+          cache-from: type=gha,scope=echoradio-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=echoradio-${{ matrix.arch }}
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish multi-arch manifest and release
+    needs:
+      - verify
+      - build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve the lowercase image name
+        run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Create the multi-arch manifest
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          mapfile -t tags < <(jq -r '.tags[]' <<< "${DOCKER_METADATA_OUTPUT_JSON}")
+          args=()
+          for tag in "${tags[@]}"; do
+            args+=(-t "${tag}")
+          done
+          for digest in *; do
+            args+=("${IMAGE}@sha256:${digest}")
+          done
+          docker buildx imagetools create "${args[@]}"
+
+      - name: Inspect the published manifest
+        run: |
+          docker buildx imagetools inspect \
+            "${{ env.IMAGE }}:${{ needs.verify.outputs.version }}"
 
       - name: Release notes from CHANGELOG
-        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          V="${{ steps.meta.outputs.version }}"
-          awk -v v="$V" '$0 ~ "^## "v {p=1; next} /^## /{if(p) exit} p' CHANGELOG.md > notes.md
-          printf '\nDocker image: `simonsecuritypedant/echoradio:%s` (linux/amd64, linux/arm64).\n' "$V" >> notes.md
+          sed -n "/^## ${VERSION} /,\$p" CHANGELOG.md | sed '1d' | sed '/^## /,$d' > notes.md
+          printf "\nContainer image: \`%s:%s\` (linux/amd64, linux/arm64).\n" \
+            "${IMAGE}" "${VERSION}" >> notes.md
           cat notes.md
 
-      - uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
+      - uses: softprops/action-gh-release@v3
         with:
-          name: EchoRadio ${{ steps.meta.outputs.version }}
+          name: EchoRadio ${{ needs.verify.outputs.version }}
           body_path: notes.md

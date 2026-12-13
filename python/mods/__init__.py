@@ -6,7 +6,7 @@ import os
 from flask import Flask
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 
 
 def create_app() -> Flask:

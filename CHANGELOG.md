@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.2.1 --2026-12-12
+
+- Hotfix for playback error
+
 ## 2.2.0 — 2026-12-08
 
 Running many streams. A 30-stream setup (six stations in five timezones) now needs about 1.1 GB of memory instead of about 5 GB, records each station once, and starts reliably.

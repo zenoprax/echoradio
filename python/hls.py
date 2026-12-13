@@ -437,7 +437,11 @@ class SegmentIndex:
                 if self.owns_files and seg.start < cutoff_start and seg.end < before:
                     removed += self._unlink(seg.name)
             if keep_from is not None and keep_from.start > self._base["time"]:
-                self._base = {"time": keep_from.start, "seq": keep_from.seq,
+                anchor = keep_from.start
+                m = _SEGMENT_RE.match(os.path.basename(keep_from.path))
+                if m:
+                    anchor = min(anchor, int(m.group("start")) / 1000.0)
+                self._base = {"time": anchor, "seq": keep_from.seq,
                               "disc": keep_from.disc_seq - (1 if keep_from.discontinuity else 0),
                               "first_disc": keep_from.discontinuity}
                 self._save_base()

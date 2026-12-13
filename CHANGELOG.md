@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.2.2 --2026-12-12
+
+- Correct CORS headers in Nginx
+
 ## 2.2.1 --2026-12-12
 
 - Hotfix for playback error
